@@ -52,7 +52,6 @@ const S = {
   user: null,
   items: null,          // list rows
   anns: null,           // all annotation status rows
-  filters: JSON.parse(sessionStorage.getItem('filters') || '{"part":"","mine":"","open":false,"q":""}'),
   order: JSON.parse(sessionStorage.getItem('order') || '[]'),
   cur: null,            // {item, data, status, llm, dirty, saving, pending, errors, extOpen}
 };
@@ -79,7 +78,7 @@ function renderNav() {
   const nav = $('#nav');
   if (!S.user) { nav.replaceChildren(); return; }
   nav.replaceChildren(
-    h('a', { href: '#/' }, 'Items'),
+    h('a', { href: '#/' }, 'Parts'),
     h('a', { href: '#/codebook' }, 'Codebook'),
     h('span', { class: 'who' }, S.user.email),
     h('button', { class: 'linkbtn', onclick: changePassword }, 'Change password'),
@@ -127,7 +126,9 @@ async function route() {
   try {
     if (m) return await openItem(decodeURIComponent(m[1]));
     if (hash.startsWith('#/codebook')) return await renderCodebook();
-    return await renderList();
+    const pm = hash.match(/^#\/part\/(\d+)/);
+    if (pm) return await renderPart(Number(pm[1]));
+    return await renderHome();
   } catch (e) {
     console.error(e);
     $('#app').replaceChildren(h('p', { class: 'pad' }, `Error: ${e.message || e}`));
@@ -142,7 +143,7 @@ async function leaveItem() {
   return true;
 }
 
-// ---------- list ----------
+// ---------- home (parts) ----------
 async function loadList(force = false) {
   if (!S.items || force) {
     S.items = await fetchAll(() => sb.from('items')
@@ -157,76 +158,141 @@ function annsByItem() {
   return m;
 }
 
-async function renderList() {
-  $('#app').replaceChildren(h('p', { class: 'muted pad' }, 'Loading items…'));
-  await loadList();
+const nameOf = (email) => (email || '?').split('@')[0];
+const pctOf = (n, d) => `${Math.round((100 * n) / Math.max(d, 1))}%`;
+const ago = (t) => {
+  const s = (Date.now() - Date.parse(t)) / 1000;
+  if (!(s >= 0)) return '';
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} d ago`;
+};
+
+// Per-part summary: totals, items done by anyone, and who has started it.
+function partSummary() {
   const by = annsByItem();
-  const mine = (id) => (by.get(id) || []).find((a) => a.annotator === S.user.id);
-  const doneOthers = (id) => (by.get(id) || []).filter((a) => a.status === 'done');
-  const f = S.filters;
-  const saveF = () => { sessionStorage.setItem('filters', JSON.stringify(f)); draw(); };
-
-  const total = S.items.length;
-  const myDone = S.items.filter((i) => mine(i.item_id)?.status === 'done').length;
-  const myProg = S.items.filter((i) => mine(i.item_id)?.status === 'in_progress').length;
-  const anyDone = S.items.filter((i) => doneOthers(i.item_id).length > 0).length;
-  const pct = (n) => `${Math.round((100 * n) / Math.max(total, 1))}%`;
-
-  const parts = [...new Set(S.items.map((i) => i.part))].sort((a, b) => a - b);
-  const tbody = h('tbody');
-  const count = h('span', { class: 'muted' });
-
-  function draw() {
-    const q = f.q.trim().toLowerCase();
-    const rows = S.items.filter((i) => {
-      if (f.part && String(i.part) !== f.part) return false;
-      const st = mine(i.item_id)?.status || 'not_started';
-      if (f.mine && st !== f.mine) return false;
-      if (f.open && doneOthers(i.item_id).length > 0) return false;
-      if (q && !i.item_id.toLowerCase().includes(q)) return false;
-      return true;
-    });
-    S.order = rows.map((r) => r.item_id);
-    sessionStorage.setItem('order', JSON.stringify(S.order));
-    count.textContent = `${rows.length} items`;
-    tbody.replaceChildren(...rows.map((i) => {
-      const my = mine(i.item_id);
-      const done = doneOthers(i.item_id);
-      return h('tr', {},
-        h('td', {}, h('a', { href: `#/item/${i.item_id}` }, i.item_id)),
-        h('td', {}, i.part),
-        h('td', {}, i.cohort),
-        h('td', {}, i.n_posts),
-        h('td', {}, i.llm_own_use || '', i.crisis_flag ? h('span', { class: 'chip crisis', title: 'May contain suicidal content' }, 'care') : null),
-        h('td', {}, done.length ? done.map((a) => h('span', { class: 'chip done', title: a.annotator_email }, a.annotator_email.split('@')[0])) : h('span', { class: 'muted' }, '—')),
-        h('td', {}, my ? h('span', { class: `chip ${my.status}` }, human(my.status)) : h('span', { class: 'muted' }, 'not started')),
-      );
-    }));
+  const parts = new Map();
+  for (const it of S.items) {
+    if (!parts.has(it.part)) parts.set(it.part, { part: it.part, items: [], doneAny: 0, people: new Map() });
+    const p = parts.get(it.part);
+    p.items.push(it);
+    const rows = by.get(it.item_id) || [];
+    if (rows.some((a) => a.status === 'done')) p.doneAny += 1;
+    for (const a of rows) {
+      if (!p.people.has(a.annotator)) p.people.set(a.annotator, { id: a.annotator, email: a.annotator_email, done: 0, prog: 0, skipped: 0, last: '' });
+      const q = p.people.get(a.annotator);
+      if (a.status === 'done') q.done += 1; else if (a.status === 'skipped') q.skipped += 1; else q.prog += 1;
+      if ((a.updated_at || '') > q.last) q.last = a.updated_at || '';
+    }
   }
+  return [...parts.values()].sort((a, b) => a.part - b.part);
+}
 
-  const sel = (key, opts) => h('select', { onchange: (e) => { f[key] = e.target.value; saveF(); } },
-    opts.map(([v, t]) => { const o = h('option', { value: v }, t); if (String(f[key]) === v) o.selected = true; return o; }));
+function setOrder(ids) { S.order = ids; sessionStorage.setItem('order', JSON.stringify(ids)); }
+function partIds(part) { return (S.items || []).filter((i) => i.part === part).map((i) => i.item_id); }
 
-  const view = h('div', { class: 'listwrap' },
+// First item in the part that I haven't finished (done/skipped), else the first item.
+function nextForMe(p) {
+  const mine = new Map(S.anns.filter((a) => a.annotator === S.user.id).map((a) => [a.item_id, a.status]));
+  const ids = p.items.map((i) => i.item_id);
+  return ids.find((id) => mine.get(id) === 'in_progress') || ids.find((id) => !mine.has(id)) || ids.find((id) => mine.get(id) !== 'done') || ids[0];
+}
+
+function startPart(p) { setOrder(p.items.map((i) => i.item_id)); location.hash = `#/item/${nextForMe(p)}`; }
+
+function peopleLine(p) {
+  const ppl = [...p.people.values()].sort((a, b) => (b.last > a.last ? 1 : -1));
+  if (!ppl.length) return h('div', { class: 'people none' }, 'Not started yet');
+  return h('div', { class: 'people' },
+    h('span', { class: 'muted' }, 'Working on it: '),
+    ...ppl.map((q) => h('span', {
+      class: `who-chip${q.id === S.user.id ? ' me' : ''}`,
+      title: `${q.email} · last saved ${ago(q.last)}`,
+    }, q.id === S.user.id ? 'you' : nameOf(q.email),
+    h('small', {}, ` ${q.done} done${q.prog ? `, ${q.prog} in progress` : ''}${q.skipped ? `, ${q.skipped} skipped` : ''}`))));
+}
+
+async function renderHome() {
+  $('#app').replaceChildren(h('p', { class: 'muted pad' }, 'Loading…'));
+  await loadList();
+  const parts = partSummary();
+  const total = S.items.length;
+  const by = annsByItem();
+  const anyDone = S.items.filter((i) => (by.get(i.item_id) || []).some((a) => a.status === 'done')).length;
+  const myDone = S.anns.filter((a) => a.annotator === S.user.id && a.status === 'done').length;
+  const inProg = S.items.filter((i) => { const r = by.get(i.item_id) || []; return r.length && !r.some((a) => a.status === 'done'); }).length;
+  const people = new Set(S.anns.map((a) => a.annotator)).size;
+  const started = parts.filter((p) => p.people.size).length;
+  const totalAnns = S.anns.filter((a) => a.status === 'done').length;
+
+  const stat = (big, label, bar) => h('div', { class: 'stat' }, h('b', {}, big), h('span', { class: 'muted' }, label),
+    bar != null ? h('div', { class: 'bar' }, h('span', { style: `width:${bar}` })) : null);
+
+  const cards = parts.map((p) => {
+    const mine = p.people.get(S.user.id);
+    const n = p.items.length;
+    const complete = p.doneAny === n;
+    return h('div', { class: `pcard${complete ? ' complete' : ''}${p.people.size ? ' started' : ''}`, 'data-part': p.part },
+      h('div', { class: 'phead' },
+        h('a', { href: `#/part/${p.part}`, class: 'pname' }, `Part ${p.part}`),
+        h('span', { class: 'pcount' }, `${p.doneAny} / ${n} done`)),
+      h('div', { class: 'bar wide' }, h('span', { style: `width:${pctOf(p.doneAny, n)}` })),
+      peopleLine(p),
+      h('div', { class: 'pfoot' },
+        h('span', { class: 'muted' }, mine ? `You: ${mine.done} / ${n} done` : `${n} items`),
+        h('a', { href: `#/part/${p.part}`, class: 'muted' }, 'View items'),
+        h('button', { class: `btn small${mine ? ' primary' : ''}`, onclick: () => startPart(p) },
+          mine ? (mine.done >= n ? 'Review' : 'Continue') : 'Start')),
+    );
+  });
+
+  $('#app').replaceChildren(h('div', { class: 'listwrap' },
+    h('div', { class: 'homehead' },
+      h('h1', {}, 'Annotation parts'),
+      h('button', { class: 'btn small', onclick: () => renderHome() }, 'Refresh')),
     h('div', { class: 'stats' },
-      h('div', { class: 'stat' }, h('b', {}, `${myDone} / ${total}`), 'done by you', h('div', { class: 'bar' }, h('span', { style: `width:${pct(myDone)}` }))),
-      h('div', { class: 'stat' }, h('b', {}, myProg), 'in progress (you)'),
-      h('div', { class: 'stat' }, h('b', {}, `${anyDone} / ${total}`), 'done by at least one person', h('div', { class: 'bar' }, h('span', { style: `width:${pct(anyDone)}` }))),
+      stat(`${anyDone} / ${total}`, 'items done by at least one person', pctOf(anyDone, total)),
+      stat(`${myDone}`, 'items done by you'),
+      stat(`${inProg}`, 'items started, not yet done'),
+      stat(`${started} / ${parts.length}`, 'parts started'),
+      stat(`${people}`, `annotator${people === 1 ? '' : 's'} active · ${totalAnns} annotations done`),
     ),
-    h('div', { class: 'filters' },
-      sel('part', [['', 'All parts'], ...parts.map((p) => [String(p), `Part ${p}`])]),
-      sel('mine', [['', 'Any status (me)'], ['not_started', 'Not started'], ['in_progress', 'In progress'], ['done', 'Done'], ['skipped', 'Skipped']]),
-      h('label', {}, h('input', { type: 'checkbox', checked: f.open, onchange: (e) => { f.open = e.target.checked; saveF(); } }), ' Only items nobody has finished'),
-      h('input', { type: 'search', placeholder: 'Find item id…', value: f.q, oninput: (e) => { f.q = e.target.value; saveF(); } }),
-      h('button', { class: 'btn small', onclick: async () => { await loadList(true); renderList(); } }, 'Refresh'),
-      count,
-    ),
+    h('p', { class: 'muted hint' }, 'Pick a part to work on. If someone is already working on a part, the card says who, so you can choose another one.'),
+    h('div', { class: 'pgrid' }, ...cards)));
+}
+
+async function renderPart(part) {
+  $('#app').replaceChildren(h('p', { class: 'muted pad' }, 'Loading…'));
+  await loadList();
+  const p = partSummary().find((x) => x.part === part);
+  if (!p) { $('#app').replaceChildren(h('p', { class: 'pad' }, `No part ${part}.`)); return; }
+  setOrder(p.items.map((i) => i.item_id));
+  const by = annsByItem();
+  const n = p.items.length;
+  const mine = p.people.get(S.user.id);
+  const rows = p.items.map((i) => {
+    const rs = by.get(i.item_id) || [];
+    const my = rs.find((a) => a.annotator === S.user.id);
+    const others = rs.filter((a) => a.annotator !== S.user.id);
+    return h('tr', {},
+      h('td', {}, h('a', { href: `#/item/${i.item_id}` }, i.item_id)),
+      h('td', {}, i.n_posts),
+      h('td', {}, i.llm_own_use || '', i.crisis_flag ? h('span', { class: 'chip crisis', title: 'May contain suicidal content' }, 'care') : null),
+      h('td', {}, others.length ? others.map((a) => h('span', { class: `chip ${a.status}`, title: `${a.annotator_email}: ${human(a.status)}` }, nameOf(a.annotator_email))) : h('span', { class: 'muted' }, '—')),
+      h('td', {}, my ? h('span', { class: `chip ${my.status}` }, human(my.status)) : h('span', { class: 'muted' }, 'not started')),
+    );
+  });
+  $('#app').replaceChildren(h('div', { class: 'listwrap' },
+    h('div', { class: 'homehead' },
+      h('a', { href: '#/' }, '← All parts'),
+      h('h1', {}, `Part ${part}`),
+      h('span', { class: 'muted' }, `${p.doneAny} / ${n} done by at least one person${mine ? ` · you: ${mine.done} done` : ''}`),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn primary', onclick: () => startPart(p) }, mine ? 'Continue' : 'Start this part')),
+    peopleLine(p),
     h('table', { class: 'items' },
-      h('thead', {}, h('tr', {}, ['Item', 'Part', 'Cohort', 'Posts', 'AI: own use', 'Done by', 'You'].map((t) => h('th', {}, t)))),
-      tbody),
-  );
-  $('#app').replaceChildren(view);
-  draw();
+      h('thead', {}, h('tr', {}, ['Item', 'Posts', 'AI: own use', 'Others', 'You'].map((t) => h('th', {}, t)))),
+      h('tbody', {}, ...rows))));
 }
 
 // ---------- codebook ----------
@@ -358,12 +424,15 @@ async function finish(status) {
   go(+1);
 }
 
-function go(step) {
-  const ids = S.order.length ? S.order : (S.items || []).map((i) => i.item_id);
-  const i = ids.indexOf(S.cur?.item.item_id);
-  const next = ids[i + step];
+async function go(step) {
+  const it = S.cur?.item;
+  if (!it) return;
+  if (!S.items) { try { await loadList(); } catch { /* fall back to this item only */ } }
+  if (!S.order.includes(it.item_id)) setOrder(partIds(it.part).length ? partIds(it.part) : [it.item_id]);
+  const i = S.order.indexOf(it.item_id);
+  const next = S.order[i + step];
   if (i >= 0 && next) location.hash = `#/item/${next}`;
-  else { toast(step > 0 ? 'End of the list.' : 'Start of the list.'); if (step > 0) location.hash = '#/'; }
+  else { toast(step > 0 ? `End of part ${it.part}.` : 'Start of the part.'); if (step > 0) location.hash = `#/part/${it.part}`; }
 }
 
 function onKey(e) {
@@ -374,11 +443,12 @@ function onKey(e) {
 
 function renderItem() {
   const it = S.cur.item;
-  const ids = S.order.length ? S.order : [];
+  if (!S.order.includes(it.item_id) && partIds(it.part).length) setOrder(partIds(it.part));
+  const ids = S.order;
   const pos = ids.indexOf(it.item_id);
   const crisis = it.crisis_flag;
   const bar = h('div', { class: 'itembar' },
-    h('a', { href: '#/' }, '← Items'),
+    h('a', { href: `#/part/${it.part}` }, `← Part ${it.part}`),
     h('span', { class: 'title' }, it.item_id),
     h('span', { class: 'muted' }, `Part ${it.part} · ${it.cohort} · ${it.n_posts} post${it.n_posts === 1 ? '' : 's'}${pos >= 0 ? ` · ${pos + 1} of ${ids.length}` : ''}`),
     h('span', { class: 'spacer' }),
