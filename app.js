@@ -2,8 +2,8 @@
 // Pages (hash routes): #/ item list · #/item/<id> annotate · #/codebook
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
 import { marked } from 'https://cdn.jsdelivr.net/npm/marked@12/lib/marked.esm.js';
-import { CONFIG } from './config.js';
-import { SPEC } from './fields.js';
+import { CONFIG } from './config.js?v=20261208000836';
+import { SPEC } from './fields.js?v=20261208000836';
 
 const sb = createClient(CONFIG.supabaseUrl, CONFIG.supabaseKey, {
   auth: { persistSession: true, autoRefreshToken: true },
@@ -297,7 +297,7 @@ async function renderPart(part) {
 
 // ---------- codebook ----------
 async function renderCodebook() {
-  const md = await (await fetch('codebook.md', { cache: 'no-cache' })).text();
+  const md = await (await fetch('codebook.md?v=20261208000836', { cache: 'no-cache' })).text();
   const div = h('div', { class: 'codebook' });
   div.innerHTML = marked.parse(md); // our own file, not user content
   $('#app').replaceChildren(div);
